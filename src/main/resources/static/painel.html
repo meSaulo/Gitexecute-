@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitExecute — Painel</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --surface: #ffffff; --text: #1d2433; --muted: #6b7385;
+    --border: #dfe2e8; --accent: #3b5bdb; --track: #e6e8ee; --danger: #c92a2a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161c; --surface: #1d2028; --text: #e8eaf0; --muted: #9aa1b2;
+      --border: #2d313c; --accent: #748ffc; --track: #2d313c; --danger: #ff8787;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  [hidden] { display: none !important; }
+
+  #login { max-width: 320px; margin: 15vh auto; padding: 24px; background: var(--surface);
+           border: 1px solid var(--border); border-radius: 10px; }
+  #login h1 { margin: 0 0 16px; font-size: 20px; }
+  input[type=text], input[type=email], input[type=password] {
+    width: 100%; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+  button { padding: 8px 12px; border: 0; border-radius: 6px; background: var(--accent);
+           color: #fff; font: inherit; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  #loginError, #status.error { color: var(--danger); }
+
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+           background: var(--surface); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 16px; flex: 1; }
+  #status { color: var(--muted); font-size: 12px; }
+
+  #board { display: flex; gap: 12px; padding: 16px; overflow-x: auto; align-items: flex-start; }
+  .column { flex: 0 0 270px; background: var(--bg); }
+  .column h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .column h2 span { background: var(--track); border-radius: 10px; padding: 1px 7px; margin-left: 4px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 8px 2px; }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+          border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  .card.s-IN_REVIEW { border-left-color: #f59f00; }
+  .card.s-CHANGES_REQUESTED { border-left-color: #e8590c; }
+  .card.s-APPROVED { border-left-color: #2f9e44; }
+  .card.s-DONE { border-left-color: #868e96; }
+  .card.s-CANCELLED { border-left-color: #c92a2a; opacity: .75; }
+  .card.suggestion { border-left-color: #9775fa; }
+  .card .title { font-weight: 600; cursor: pointer; word-break: break-word; }
+  .card .meta { color: var(--muted); font-size: 12px; margin: 2px 0 8px; word-break: break-all; }
+  .bar { height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
+  .fill { height: 100%; background: var(--accent); }
+  .row { display: flex; justify-content: space-between; align-items: center; font-size: 12px;
+         color: var(--muted); margin-top: 4px; }
+  .row a { color: var(--accent); text-decoration: none; }
+  .details { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .item { display: flex; gap: 6px; align-items: flex-start; padding: 2px 0; }
+  .item.done span { text-decoration: line-through; color: var(--muted); }
+  .add { display: flex; gap: 6px; margin-top: 8px; }
+  .add input { margin: 0; }
+</style>
+</head>
+<body>
+
+<form id="login" hidden>
+  <h1>GitExecute</h1>
+  <input id="email" type="email" placeholder="E-mail" autocomplete="username" required>
+  <input id="password" type="password" placeholder="Senha" autocomplete="current-password" required>
+  <button type="submit">Entrar</button>
+  <p id="loginError"></p>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <h1>GitExecute</h1>
+    <span id="status"></span>
+    <button class="ghost" id="refresh" type="button">Atualizar</button>
+    <button class="ghost" id="logout" type="button">Sair</button>
+  </header>
+  <div id="board"></div>
+</div>
+
+<script>
+const COLUMNS = [
+  { key: 'SUGGESTIONS',       title: 'Sugestões' },
+  { key: 'IN_PROGRESS',       title: 'Em andamento' },
+  { key: 'IN_REVIEW',         title: 'Em review' },
+  { key: 'CHANGES_REQUESTED', title: 'Mudanças solicitadas' },
+  { key: 'APPROVED',          title: 'Aprovadas' },
+  { key: 'DONE',              title: 'Concluídas' },
+  { key: 'CANCELLED',         title: 'Canceladas' },
+];
+
+let token = sessionStorage.getItem('token');
+let tasks = [];
+let suggestions = [];
+const expanded = new Set();   // ids de tarefas com o checklist aberto
+const details = {};           // id -> detalhe (GET /tasks/{id})
+let timer = null;
+
+// ---------- utilidades ----------
+// Cria elementos pelo DOM. Texto entra como texto (nunca como HTML).
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null) continue;
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined) continue;
+    node.append(child);
+  }
+  return node;
+}
+
+// só aceita links http(s); evita "javascript:..." vindo de dados externos
+function safeUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+}
+
+function setStatus(text, isError = false) {
+  const status = document.getElementById('status');
+  status.textContent = text;
+  status.className = isError ? 'error' : '';
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + token,
+      ...(options.headers || {}),
+    },
+  });
+  if (response.status === 401) {
+    logout();
+    throw new Error('Sessão expirada');
+  }
+  if (!response.ok) throw new Error('Erro ' + response.status);
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
+}
+
+// ---------- login ----------
+async function login(event) {
+  event.preventDefault();
+  const error = document.getElementById('loginError');
+  error.textContent = '';
+  try {
+    const response = await fetch('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: document.getElementById('email').value,
+        password: document.getElementById('password').value,
+      }),
+    });
+    if (!response.ok) throw new Error();
+    token = (await response.json()).token;
+    sessionStorage.setItem('token', token);
+    start();
+  } catch (e) {
+    error.textContent = 'E-mail ou senha inválidos';
+  }
+}
+
+function logout() {
+  token = null;
+  sessionStorage.removeItem('token');
+  clearInterval(timer);
+  document.getElementById('app').hidden = true;
+  document.getElementById('login').hidden = false;
+}
+
+function start() {
+  document.getElementById('login').hidden = true;
+  document.getElementById('app').hidden = false;
+  load();
+  clearInterval(timer);
+  timer = setInterval(() => {
+    // não atualiza enquanto a pessoa digita
+    if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+    load();
+  }, 10000);
+}
+
+// ---------- dados ----------
+async function load() {
+  try {
+    [tasks, suggestions] = await Promise.all([api('/tasks'), api('/task-suggestions')]);
+
+    const ids = new Set(tasks.map((t) => t.id));
+    for (const id of [...expanded]) if (!ids.has(id)) expanded.delete(id);
+    await Promise.all([...expanded].map(loadDetail));
+
+    render();
+    setStatus('Atualizado às ' + new Date().toLocaleTimeString('pt-BR'));
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+}
+
+async function loadDetail(id) {
+  details[id] = await api('/tasks/' + id);
+}
+
+async function run(action) {
+  try {
+    await action();
+    await load();
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+}
+
+// ---------- tela ----------
+function render() {
+  const board = document.getElementById('board');
+  board.replaceChildren(...COLUMNS.map(renderColumn));
+}
+
+function renderColumn(column) {
+  const cards = column.key === 'SUGGESTIONS'
+    ? suggestions.map(renderSuggestion)
+    : tasks.filter((t) => t.status === column.key).map(renderTask);
+
+  return el('section', { class: 'column', 'data-column': column.key },
+    el('h2', {}, column.title, el('span', {}, cards.length)),
+    cards.length ? cards : el('div', { class: 'empty' }, 'Nenhuma')
+  );
+}
+
+function renderSuggestion(suggestion) {
+  return el('div', { class: 'card suggestion' },
+    el('div', { class: 'title' }, suggestion.title),
+    el('div', { class: 'meta' }, suggestion.branch),
+    el('button', {
+      type: 'button',
+      class: 'accept',
+      onclick: () => run(() => api('/task-suggestions/' + suggestion.id + '/accept', { method: 'POST' })),
+    }, 'Aceitar')
+  );
+}
+
+function renderTask(task) {
+  const isOpen = expanded.has(task.id);
+  const prUrl = safeUrl(task.prUrl);
+
+  return el('div', { class: 'card s-' + task.status, 'data-task': task.id },
+    el('div', {
+      class: 'title',
+      onclick: async () => {
+        if (expanded.has(task.id)) expanded.delete(task.id);
+        else { expanded.add(task.id); await loadDetail(task.id).catch(() => {}); }
+        render();
+      },
+    }, task.title),
+    el('div', { class: 'meta' }, task.repository + ' · ' + task.branch),
+    el('div', { class: 'bar' }, el('div', { class: 'fill', style: 'width:' + task.percent + '%' })),
+    el('div', { class: 'row' },
+      el('span', {}, task.total ? task.done + '/' + task.total + ' (' + task.percent + '%)' : 'sem checklist'),
+      task.prNumber ? (prUrl ? el('a', { href: prUrl, target: '_blank', rel: 'noopener' }, 'PR #' + task.prNumber)
+                            : el('span', {}, 'PR #' + task.prNumber)) : null
+    ),
+    isOpen ? renderDetails(task) : null
+  );
+}
+
+function renderDetails(task) {
+  const detail = details[task.id];
+  const items = detail ? detail.checklist.items : [];
+
+  const input = el('input', { type: 'text', placeholder: 'Novo item do checklist', class: 'new-item' });
+  const add = () => {
+    const title = input.value.trim();
+    if (!title) return;
+    run(() => api('/tasks/' + task.id + '/subtasks', { method: 'POST', body: JSON.stringify({ title }) }));
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+
+  return el('div', { class: 'details' },
+    items.length ? items.map((item) =>
+      el('label', { class: 'item' + (item.status === 'DONE' ? ' done' : '') },
+        el('input', {
+          type: 'checkbox',
+          ...(item.status === 'DONE' ? { checked: '' } : {}),
+          onchange: (e) => run(() => api('/subtasks/' + item.id + '/status', {
+            method: 'PATCH',
+            body: JSON.stringify({ status: e.target.checked ? 'DONE' : 'PENDING' }),
+          })),
+        }),
+        el('span', {}, '#' + item.number + ' ' + item.title)
+      )
+    ) : el('div', { class: 'empty' }, 'Checklist vazio'),
+    el('div', { class: 'add' }, input, el('button', { type: 'button', class: 'add-btn', onclick: add }, '+'))
+  );
+}
+
+// ---------- início ----------
+document.getElementById('login').addEventListener('submit', login);
+document.getElementById('logout').addEventListener('click', logout);
+document.getElementById('refresh').addEventListener('click', load);
+if (token) start(); else document.getElementById('login').hidden = false;
+</script>
+</body>
+</html>
